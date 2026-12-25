@@ -4,6 +4,7 @@ Core API views — dashboard stats, Splunk health, search proxy, and user info.
 These views talk to SplunkService to get real data from Splunk.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 
 from rest_framework import status
@@ -71,14 +72,18 @@ def dashboard(request):
     try:
         splunk = SplunkService()
 
-        data = {
-            "stats": splunk.get_dashboard_stats(earliest, latest),
-            "events_over_time": splunk.get_events_over_time("1h", earliest, latest),
-            "top_hosts": splunk.get_top_hosts(10, earliest, latest),
-            "top_users": splunk.get_top_users(10, earliest, latest),
-            "top_event_codes": splunk.get_top_event_codes(10, earliest, latest),
-            "auth_summary": splunk.get_auth_summary(earliest, latest),
+        queries = {
+            "stats": lambda: splunk.get_dashboard_stats(earliest, latest),
+            "events_over_time": lambda: splunk.get_events_over_time("1h", earliest, latest),
+            "top_hosts": lambda: splunk.get_top_hosts(10, earliest, latest),
+            "top_users": lambda: splunk.get_top_users(10, earliest, latest),
+            "top_event_codes": lambda: splunk.get_top_event_codes(10, earliest, latest),
+            "auth_summary": lambda: splunk.get_auth_summary(earliest, latest),
         }
+
+        with ThreadPoolExecutor(max_workers=len(queries)) as executor:
+            futures = {key: executor.submit(fn) for key, fn in queries.items()}
+            data = {key: future.result() for key, future in futures.items()}
 
         return Response(data, status=status.HTTP_200_OK)
 
@@ -243,10 +248,13 @@ def correlate_events(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    earliest = request.data.get("earliest", "-24h")
+    latest = request.data.get("latest", "now")
+
     try:
         splunk = SplunkService()
         events = splunk.get_correlated_events(
-            host, username, pivot_time, window_minutes
+            host, username, pivot_time, window_minutes, earliest, latest
         )
         return Response({
             "host": host,
@@ -255,6 +263,11 @@ def correlate_events(request):
             "event_count": len(events),
             "events": events,
         })
+    except ValueError as e:
+        return Response(
+            {"error": str(e)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     except (SplunkConnectionError, SplunkAuthError, SplunkSearchError) as e:
         return Response(
             {"error": str(e)},

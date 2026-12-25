@@ -88,14 +88,14 @@ export default function ThreatHunting() {
         {/* Hunt Catalog List */}
         <div className="card" style={{ padding: '1rem', height: 'calc(100vh - 200px)', display: 'flex', flexDirection: 'column' }}>
           <div style={{ position: 'relative', marginBottom: '1rem' }}>
-            <Search size={16} style={{ position: 'absolute', left: '10px', top: '10px', color: '#64748b' }} />
+            <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#64748b', pointerEvents: 'none' }} />
             <input
               type="text"
               placeholder="Search hunts or MITRE ID..."
               className="form-control"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              style={{ paddingLeft: '2rem', width: '100%' }}
+              style={{ paddingLeft: '2.4rem', width: '100%' }}
             />
           </div>
 

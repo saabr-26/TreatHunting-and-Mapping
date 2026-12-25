@@ -12,6 +12,7 @@ Why this exists:
 - Makes it easy to mock Splunk for testing
 """
 
+from datetime import datetime, timedelta, timezone
 import logging
 import time
 from typing import Optional
@@ -103,17 +104,21 @@ class SplunkService:
         earliest: str = "-24h",
         latest: str = "now",
         max_results: int = 1000,
+        oneshot: bool = False,
     ) -> list[dict]:
         """
         Execute an SPL search against Splunk and return results.
 
-        This creates a search job, waits for completion, then retrieves results.
+        By default this creates an async search job, polls until completion
+        with adaptive backoff, then retrieves results. Pass oneshot=True for
+        lightweight stats queries to return results in a single HTTP request.
 
         Args:
             spl: The SPL query string (e.g., 'index=threathunt EventCode=4625')
-            earliest: Start time (Splunk format, e.g., '-24h', '-7d')
+            earliest: Start time (Splunk format or epoch string, e.g., '-24h', '1700000000')
             latest: End time (e.g., 'now')
             max_results: Maximum number of results to return
+            oneshot: Execute in Splunk oneshot mode (single request, no polling)
 
         Returns:
             List of event dictionaries
@@ -122,9 +127,34 @@ class SplunkService:
         if spl.strip().startswith("index="):
             spl = f"search {spl}"
 
-        logger.info(f"Executing Splunk search: {spl[:100]}...")
+        logger.info(f"Executing Splunk search (oneshot={oneshot}): {spl[:100]}...")
 
         try:
+            if oneshot:
+                oneshot_response = requests.post(
+                    f"{self.base_url}/services/search/jobs",
+                    auth=self.auth,
+                    verify=self.verify_ssl,
+                    timeout=self.timeout,
+                    data={
+                        "search": spl,
+                        "earliest_time": earliest,
+                        "latest_time": latest,
+                        "exec_mode": "oneshot",
+                        "output_mode": "json",
+                        "count": max_results,
+                    },
+                )
+                if oneshot_response.status_code == 401:
+                    raise SplunkAuthError("Invalid Splunk credentials.")
+                if oneshot_response.status_code == 400:
+                    raise SplunkSearchError(f"Invalid SPL query: {oneshot_response.text}")
+                oneshot_response.raise_for_status()
+
+                events = oneshot_response.json().get("results", [])
+                logger.info(f"Oneshot search returned {len(events)} results.")
+                return events
+
             # Step 1: Create the search job
             create_response = requests.post(
                 f"{self.base_url}/services/search/jobs",
@@ -152,9 +182,11 @@ class SplunkService:
 
             logger.info(f"Search job created: SID={sid}")
 
-            # Step 2: Poll until the job is done
+            # Step 2: Poll until the job is done (adaptive interval, 120s deadline)
             job_url = f"{self.base_url}/services/search/jobs/{sid}"
-            for _ in range(120):  # Max wait: 120 seconds
+            deadline = time.monotonic() + 120
+            attempt = 0
+            while time.monotonic() < deadline:
                 status_response = requests.get(
                     job_url,
                     auth=self.auth,
@@ -174,7 +206,14 @@ class SplunkService:
                         f"Search job failed: {job_info.get('messages', '')}"
                     )
 
-                time.sleep(1)
+                attempt += 1
+                if attempt <= 10:
+                    delay = 0.2
+                elif attempt <= 30:
+                    delay = 0.5
+                else:
+                    delay = 1.0
+                time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
             else:
                 raise SplunkSearchError("Search job timed out after 120 seconds.")
 
@@ -236,6 +275,38 @@ class SplunkService:
         spl = f"index={self.index} EventCode={event_code} | sort -_time | head 500"
         return self.execute_search(spl, earliest, latest)
 
+    @staticmethod
+    def _parse_pivot_time(pivot_time) -> datetime:
+        """
+        Parse a pivot timestamp (ISO 8601 string or Unix epoch) into a
+        timezone-aware UTC datetime. Raises ValueError if invalid.
+        """
+        if isinstance(pivot_time, (int, float)):
+            return datetime.fromtimestamp(pivot_time, tz=timezone.utc)
+
+        if not isinstance(pivot_time, str) or not pivot_time.strip():
+            raise ValueError("pivot_time must be a valid ISO 8601 timestamp or Unix epoch.")
+
+        raw = pivot_time.strip()
+        try:
+            # Handle numeric epoch strings
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except ValueError:
+            pass
+
+        # Normalize trailing 'Z' for Python < 3.11 compatibility
+        normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid pivot_time '{pivot_time}'. Use ISO 8601 format (e.g., '2026-10-12T16:30:00Z')."
+            ) from exc
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
     def get_correlated_events(
         self,
         host: str,
@@ -264,10 +335,19 @@ class SplunkService:
 
         spl = " ".join(parts) + " | sort _time | head 1000"
 
-        # If a pivot time is given, narrow the search window
-        if pivot_time:
-            search_earliest = f"-{window_minutes}m@m"
-            search_latest = f"+{window_minutes}m@m"
+        # If a pivot time is given, center the exact search window around it
+        if pivot_time is not None and str(pivot_time).strip() != "":
+            try:
+                window = int(window_minutes)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("window_minutes must be a positive integer.") from exc
+            if window <= 0:
+                raise ValueError("window_minutes must be a positive integer.")
+
+            pivot_dt = self._parse_pivot_time(pivot_time)
+            window_delta = timedelta(minutes=window)
+            search_earliest = str(int((pivot_dt - window_delta).timestamp()))
+            search_latest = str(int((pivot_dt + window_delta).timestamp()))
         else:
             search_earliest = earliest
             search_latest = latest
@@ -289,7 +369,7 @@ class SplunkService:
             f"dc(EventCode) as unique_event_codes"
         )
 
-        results = self.execute_search(stats_spl, earliest, latest)
+        results = self.execute_search(stats_spl, earliest, latest, oneshot=True)
 
         if results:
             stats = results[0]
@@ -311,21 +391,21 @@ class SplunkService:
     ) -> list[dict]:
         """Get event count bucketed over time for chart visualization."""
         spl = f"index={self.index} | timechart span={span} count"
-        return self.execute_search(spl, earliest, latest)
+        return self.execute_search(spl, earliest, latest, oneshot=True)
 
     def get_top_event_codes(
         self, limit: int = 20, earliest: str = "-24h", latest: str = "now"
     ) -> list[dict]:
         """Get the most common Event IDs."""
         spl = f"index={self.index} | top limit={limit} EventCode"
-        return self.execute_search(spl, earliest, latest)
+        return self.execute_search(spl, earliest, latest, oneshot=True)
 
     def get_top_hosts(
         self, limit: int = 20, earliest: str = "-24h", latest: str = "now"
     ) -> list[dict]:
         """Get hosts with the most events."""
         spl = f"index={self.index} | top limit={limit} host"
-        return self.execute_search(spl, earliest, latest)
+        return self.execute_search(spl, earliest, latest, oneshot=True)
 
     def get_top_users(
         self, limit: int = 20, earliest: str = "-24h", latest: str = "now"
@@ -336,7 +416,7 @@ class SplunkService:
             f"| eval username=coalesce(user,User,Account_Name,TargetUserName,SubjectUserName) "
             f"| top limit={limit} username"
         )
-        return self.execute_search(spl, earliest, latest)
+        return self.execute_search(spl, earliest, latest, oneshot=True)
 
     def get_auth_summary(
         self, earliest: str = "-24h", latest: str = "now"
@@ -347,7 +427,7 @@ class SplunkService:
             f"| stats count by EventCode "
             f'| eval status=if(EventCode=4624,"Success","Failure")'
         )
-        results = self.execute_search(spl, earliest, latest)
+        results = self.execute_search(spl, earliest, latest, oneshot=True)
         summary = {"success": 0, "failure": 0}
         for r in results:
             if r.get("status") == "Success":
